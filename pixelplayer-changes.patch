@@ -1,0 +1,430 @@
+diff --git a/app/src/main/java/com/theveloper/pixelplay/data/preferences/ThemePreferencesRepository.kt b/app/src/main/java/com/theveloper/pixelplay/data/preferences/ThemePreferencesRepository.kt
+index 95029d2..8cac127 100644
+--- a/app/src/main/java/com/theveloper/pixelplay/data/preferences/ThemePreferencesRepository.kt
++++ b/app/src/main/java/com/theveloper/pixelplay/data/preferences/ThemePreferencesRepository.kt
+@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.edit
+ import androidx.datastore.preferences.core.intPreferencesKey
+ import androidx.datastore.preferences.core.stringPreferencesKey
+ import kotlinx.coroutines.flow.Flow
++import kotlinx.coroutines.flow.first
+ import kotlinx.coroutines.flow.map
+ import javax.inject.Inject
+ import javax.inject.Singleton
+@@ -37,6 +38,28 @@ class ThemePreferencesRepository @Inject constructor(
+         AlbumArtColorAccuracy.clamp(preferences[Keys.ALBUM_ART_COLOR_ACCURACY] ?: AlbumArtColorAccuracy.DEFAULT)
+     }
+ 
++    /** Palette style chosen for one specific artwork, or null to follow the app setting. */
++    suspend fun albumPaletteOverride(artUri: String): AlbumArtPaletteStyle? {
++        val stored = dataStore.data.first()[overrideKey(artUri)] ?: return null
++        return AlbumArtPaletteStyle.entries.firstOrNull { it.storageKey == stored }
++    }
++
++    suspend fun setAlbumPaletteOverride(artUris: Collection<String>, style: AlbumArtPaletteStyle?) {
++        dataStore.edit { preferences ->
++            artUris.forEach { uri ->
++                if (style == null) {
++                    preferences.remove(overrideKey(uri))
++                } else {
++                    preferences[overrideKey(uri)] = style.storageKey
++                }
++            }
++        }
++    }
++
++    // The "?t=" cache-buster changes when artwork is edited, so it is not part of the key.
++    private fun overrideKey(artUri: String) =
++        stringPreferencesKey("album_palette_override|" + artUri.substringBefore("?t="))
++
+     suspend fun setPlayerThemePreference(themeMode: String) =
+         dataStore.edit { preferences ->
+             preferences[Keys.PLAYER_THEME_PREFERENCE] = themeMode
+diff --git a/app/src/main/java/com/theveloper/pixelplay/data/service/MusicService.kt b/app/src/main/java/com/theveloper/pixelplay/data/service/MusicService.kt
+index adab461..b054ab2 100644
+--- a/app/src/main/java/com/theveloper/pixelplay/data/service/MusicService.kt
++++ b/app/src/main/java/com/theveloper/pixelplay/data/service/MusicService.kt
+@@ -353,6 +353,19 @@ class MusicService : MediaLibraryService() {
+         refreshMediaSessionUi(session)
+     }
+ 
++    /**
++     * Once the queue has finished, park it paused on its first track, so that any play
++     * button (app, notification, headset, widget) starts the queue over.
++     */
++    private fun rewindFinishedQueue() {
++        val player = mediaSession?.player ?: engine.masterPlayer
++        if (player.mediaItemCount == 0 || player.repeatMode != Player.REPEAT_MODE_OFF) return
++
++        val first = player.currentTimeline.getFirstWindowIndex(player.shuffleModeEnabled)
++        player.pause() // before seeking, otherwise playback would restart on its own
++        player.seekTo(first, 0L)
++    }
++
+     private fun syncLocalListeningStatsFromPlayer(
+         player: Player = engine.masterPlayer,
+         forceNewSession: Boolean = false
+@@ -1325,6 +1338,7 @@ class MusicService : MediaLibraryService() {
+                 endOfTrackTimerSongId = null
+                 reportNavidromePlayback("stopped")
+                 stopNavidromePlaybackReporting()
++                rewindFinishedQueue()
+             } else {
+                 syncLocalListeningStatsFromPlayer(mediaSession?.player ?: engine.masterPlayer)
+             }
+@@ -2006,6 +2020,10 @@ class MusicService : MediaLibraryService() {
+             )
+         }
+ 
++        // An album-specific choice wins over the app-wide style.
++        val artStyle = artUriString?.let { themePreferencesRepository.albumPaletteOverride(it) }
++            ?: paletteStyle
++
+         val schemePair: ColorSchemePair? = when {
+             Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && playerTheme == ThemePreference.DYNAMIC ->
+                 ColorSchemePair(
+@@ -2016,7 +2034,7 @@ class MusicService : MediaLibraryService() {
+                 // Skip heavy palette recomputation when art, style, and accuracy haven't changed
+                 if (
+                     artUriString == cachedSchemeArtUri &&
+-                    paletteStyle == cachedSchemePaletteStyle &&
++                    artStyle == cachedSchemePaletteStyle &&
+                     colorAccuracyLevel == cachedSchemeColorAccuracy
+                 ) {
+                     cachedColorSchemePair
+@@ -2027,7 +2045,7 @@ class MusicService : MediaLibraryService() {
+                         colorAccuracyLevel = colorAccuracyLevel
+                     ).also {
+                         cachedSchemeArtUri = artUriString
+-                        cachedSchemePaletteStyle = paletteStyle
++                        cachedSchemePaletteStyle = artStyle
+                         cachedSchemeColorAccuracy = colorAccuracyLevel
+                         cachedColorSchemePair = it
+                     }
+diff --git a/app/src/main/java/com/theveloper/pixelplay/presentation/components/AlbumColorStyleSheet.kt b/app/src/main/java/com/theveloper/pixelplay/presentation/components/AlbumColorStyleSheet.kt
+new file mode 100644
+index 0000000..d496ded
+--- /dev/null
++++ b/app/src/main/java/com/theveloper/pixelplay/presentation/components/AlbumColorStyleSheet.kt
+@@ -0,0 +1,114 @@
++package com.theveloper.pixelplay.presentation.components
++
++import androidx.compose.foundation.background
++import androidx.compose.foundation.clickable
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.size
++import androidx.compose.foundation.rememberScrollState
++import androidx.compose.foundation.shape.CircleShape
++import androidx.compose.foundation.verticalScroll
++import androidx.compose.material.icons.Icons
++import androidx.compose.material.icons.rounded.Check
++import androidx.compose.material3.CircularProgressIndicator
++import androidx.compose.material3.ExperimentalMaterial3Api
++import androidx.compose.material3.Icon
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.ModalBottomSheet
++import androidx.compose.material3.Surface
++import androidx.compose.material3.Text
++import androidx.compose.material3.TextButton
++import androidx.compose.material3.rememberModalBottomSheetState
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.produceState
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.res.stringResource
++import androidx.compose.ui.unit.dp
++import com.theveloper.pixelplay.R
++import com.theveloper.pixelplay.data.model.Album
++import com.theveloper.pixelplay.data.preferences.AlbumArtPaletteStyle
++import com.theveloper.pixelplay.presentation.viewmodel.ColorSchemePair
++import com.theveloper.pixelplay.presentation.viewmodel.ThemeStateHolder
++import com.theveloper.pixelplay.ui.theme.LocalPixelPlayDarkTheme
++
++private data class AlbumColorOptions(
++    val previews: Map<AlbumArtPaletteStyle, ColorSchemePair>,
++    val selected: AlbumArtPaletteStyle?
++)
++
++/** Lets the user pick one of four color schemes generated from this album's artwork. */
++@OptIn(ExperimentalMaterial3Api::class)
++@Composable
++fun AlbumColorStyleSheet(
++    album: Album,
++    themeStateHolder: ThemeStateHolder,
++    onSelect: (AlbumArtPaletteStyle?) -> Unit,
++    onDismiss: () -> Unit
++) {
++    val isDark = LocalPixelPlayDarkTheme.current
++    val uri = album.albumArtUriString.orEmpty()
++    val options by produceState<AlbumColorOptions?>(initialValue = null, uri) {
++        value = AlbumColorOptions(
++            previews = themeStateHolder.getAlbumPalettePreviews(uri),
++            selected = themeStateHolder.getAlbumPaletteOverride(uri)
++        )
++    }
++
++    ModalBottomSheet(
++        onDismissRequest = onDismiss,
++        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
++    ) {
++        Column(
++            modifier = Modifier
++                .fillMaxWidth()
++                .verticalScroll(rememberScrollState())
++                .padding(horizontal = 16.dp, vertical = 8.dp),
++            verticalArrangement = Arrangement.spacedBy(10.dp)
++        ) {
++            Text(
++                text = stringResource(R.string.album_colors_title, album.title),
++                style = MaterialTheme.typography.titleLarge
++            )
++
++            val loaded = options
++            when {
++                loaded == null -> CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
++                loaded.previews.isEmpty() -> Text(stringResource(R.string.album_colors_unavailable))
++                else -> {
++                    loaded.previews.forEach { (style, pair) ->
++                        val scheme = if (isDark) pair.dark else pair.light
++                        Surface(
++                            color = scheme.primaryContainer,
++                            contentColor = scheme.onPrimaryContainer,
++                            shape = MaterialTheme.shapes.large,
++                            modifier = Modifier
++                                .fillMaxWidth()
++                                .clickable { onSelect(style) }
++                        ) {
++                            Row(
++                                modifier = Modifier.padding(16.dp),
++                                verticalAlignment = Alignment.CenterVertically,
++                                horizontalArrangement = Arrangement.spacedBy(8.dp)
++                            ) {
++                                Text(style.label, Modifier.weight(1f))
++                                if (style == loaded.selected) Icon(Icons.Rounded.Check, contentDescription = null)
++                                listOf(scheme.primary, scheme.secondary, scheme.tertiary).forEach { color ->
++                                    Box(Modifier.size(24.dp).background(color, CircleShape))
++                                }
++                            }
++                        }
++                    }
++                    TextButton(onClick = { onSelect(null) }, modifier = Modifier.fillMaxWidth()) {
++                        Text(stringResource(R.string.album_colors_default))
++                    }
++                }
++            }
++        }
++    }
++}
+diff --git a/app/src/main/java/com/theveloper/pixelplay/presentation/components/AlbumMultiSelectionOptionSheet.kt b/app/src/main/java/com/theveloper/pixelplay/presentation/components/AlbumMultiSelectionOptionSheet.kt
+index 50e2805..891c85c 100644
+--- a/app/src/main/java/com/theveloper/pixelplay/presentation/components/AlbumMultiSelectionOptionSheet.kt
++++ b/app/src/main/java/com/theveloper/pixelplay/presentation/components/AlbumMultiSelectionOptionSheet.kt
+@@ -61,7 +61,8 @@ fun AlbumMultiSelectionOptionSheet(
+     onPlay: () -> Unit,
+     onPlayNext: () -> Unit,
+     onAddToQueue: () -> Unit,
+-    onAddToPlaylist: () -> Unit
++    onAddToPlaylist: () -> Unit,
++    onChooseColors: (() -> Unit)? = null
+ ) {
+     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+ 
+@@ -225,6 +226,22 @@ fun AlbumMultiSelectionOptionSheet(
+                 )
+             }
+ 
++            if (
++                onChooseColors != null &&
++                selectedAlbums.size == 1 &&
++                !selectedAlbums.first().albumArtUriString.isNullOrBlank()
++            ) {
++                Spacer(modifier = Modifier.height(10.dp))
++                FilledTonalButton(
++                    onClick = onChooseColors,
++                    modifier = Modifier
++                        .fillMaxWidth()
++                        .heightIn(min = 56.dp)
++                ) {
++                    Text(stringResource(R.string.album_colors_action))
++                }
++            }
++
+             Spacer(modifier = Modifier.height(20.dp))
+         }
+     }
+diff --git a/app/src/main/java/com/theveloper/pixelplay/presentation/screens/LibraryScreen.kt b/app/src/main/java/com/theveloper/pixelplay/presentation/screens/LibraryScreen.kt
+index 5d37d02..9623bec 100644
+--- a/app/src/main/java/com/theveloper/pixelplay/presentation/screens/LibraryScreen.kt
++++ b/app/src/main/java/com/theveloper/pixelplay/presentation/screens/LibraryScreen.kt
+@@ -83,6 +83,7 @@ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.collectAsState
+ import androidx.compose.runtime.DisposableEffect
+ import androidx.compose.runtime.LaunchedEffect
++import com.theveloper.pixelplay.presentation.components.AlbumColorStyleSheet
+ import androidx.lifecycle.compose.collectAsStateWithLifecycle
+ import androidx.compose.runtime.derivedStateOf
+ import androidx.compose.runtime.getValue
+@@ -524,6 +525,7 @@ fun LibraryScreen(
+     val selectedAlbumIds = remember(selectedAlbums) { selectedAlbums.map { it.id }.toSet() }
+     val isAlbumSelectionMode = selectedAlbums.isNotEmpty()
+     var showAlbumMultiSelectionSheet by remember { mutableStateOf(false) }
++    var albumForColors by remember { mutableStateOf<Album?>(null) }
+     var showBatchEditSheet by remember { mutableStateOf(false) }
+ 
+     var songsShowLocateButton by remember { mutableStateOf(false) }
+@@ -999,7 +1001,13 @@ fun LibraryScreen(
+             playerViewModel.playerUiState
+                 .map { uiState -> uiState.toLibraryScreenProjection() }
+                 .distinctUntilChanged()
+-        }.collectAsStateWithLifecycle(initialValue = LibraryScreenPlayerProjection())
++        }.collectAsStateWithLifecycle(
++            // Start from the real state. Default values on the first frame after returning look
++            // like a sort change, which scrolls the list back to the top.
++            initialValue = remember(playerViewModel) {
++                playerViewModel.playerUiState.value.toLibraryScreenProjection()
++            }
++        )
+         val isLibraryContentEmpty by remember(playerViewModel) {
+             combine(
+                 playerViewModel.songCountFlow,
+@@ -1979,12 +1987,37 @@ fun LibraryScreen(
+         )
+     }
+ 
++    albumForColors?.let { album ->
++        AlbumColorStyleSheet(
++            album = album,
++            themeStateHolder = playerViewModel.themeStateHolder,
++            onSelect = { style ->
++                albumForColors = null
++                scope.launch {
++                    // Songs can carry their own artwork URI, so cover the whole album.
++                    val uris = (playerViewModel.getSongsForAlbums(listOf(album))
++                        .map { it.albumArtUriString } + album.albumArtUriString)
++                        .filterNotNull()
++                        .filter { it.isNotBlank() }
++                        .toSet()
++                    playerViewModel.themeStateHolder.setAlbumPaletteOverride(uris, style)
++                }
++            },
++            onDismiss = { albumForColors = null }
++        )
++    }
++
+     // Album Multi-Selection Option Sheet
+     if (showAlbumMultiSelectionSheet && selectedAlbums.isNotEmpty()) {
+         AlbumMultiSelectionOptionSheet(
+             selectedAlbums = selectedAlbums,
+             maxSelection = MAX_ALBUM_MULTI_SELECTION,
+             onDismiss = { showAlbumMultiSelectionSheet = false },
++            onChooseColors = {
++                albumForColors = selectedAlbums.singleOrNull()
++                selectedAlbums = emptyList()
++                showAlbumMultiSelectionSheet = false
++            },
+             onPlay = {
+                 playerViewModel.playSelectedAlbums(selectedAlbums)
+                 selectedAlbums = emptyList()
+diff --git a/app/src/main/java/com/theveloper/pixelplay/presentation/viewmodel/ColorSchemeProcessor.kt b/app/src/main/java/com/theveloper/pixelplay/presentation/viewmodel/ColorSchemeProcessor.kt
+index c19f535..02f5a8a 100644
+--- a/app/src/main/java/com/theveloper/pixelplay/presentation/viewmodel/ColorSchemeProcessor.kt
++++ b/app/src/main/java/com/theveloper/pixelplay/presentation/viewmodel/ColorSchemeProcessor.kt
+@@ -15,6 +15,7 @@ import coil.request.ImageRequest
+ import coil.size.Size
+ import com.theveloper.pixelplay.data.preferences.AlbumArtColorAccuracy
+ import com.theveloper.pixelplay.data.preferences.AlbumArtPaletteStyle
++import com.theveloper.pixelplay.data.preferences.ThemePreferencesRepository
+ import com.theveloper.pixelplay.data.database.AlbumArtThemeDao
+ import com.theveloper.pixelplay.data.database.AlbumArtThemeEntity
+ import com.theveloper.pixelplay.data.database.StoredColorSchemeValues
+@@ -46,7 +47,8 @@ import javax.inject.Singleton
+ @Singleton
+ class ColorSchemeProcessor @Inject constructor(
+     @ApplicationContext private val context: Context,
+-    private val albumArtThemeDao: AlbumArtThemeDao
++    private val albumArtThemeDao: AlbumArtThemeDao,
++    private val themePreferencesRepository: ThemePreferencesRepository
+ ) {
+     // In-memory LRU cache for faster access (avoids DB reads for hot paths)
+     private val memoryCache = LruCache<String, ColorSchemePair>(20)
+@@ -77,14 +79,15 @@ class ColorSchemeProcessor @Inject constructor(
+         colorAccuracyLevel: Int = AlbumArtColorAccuracy.DEFAULT,
+         forceRefresh: Boolean = false
+     ): ColorSchemePair? {
++        val style = themePreferencesRepository.albumPaletteOverride(albumArtUri) ?: paletteStyle
+         Trace.beginSection("ColorSchemeProcessor.getOrGenerate")
+         try {
+             val resolvedAccuracyLevel = AlbumArtColorAccuracy.clamp(colorAccuracyLevel)
+-            val cacheKey = buildCacheKey(albumArtUri, paletteStyle, resolvedAccuracyLevel)
++            val cacheKey = buildCacheKey(albumArtUri, style, resolvedAccuracyLevel)
+             if (!forceRefresh) {
+                 loadCachedColorScheme(
+                     albumArtUri = albumArtUri,
+-                    paletteStyle = paletteStyle,
++                    paletteStyle = style,
+                     colorAccuracyLevel = resolvedAccuracyLevel
+                 )?.let { schemePair ->
+                     Trace.endSection()
+@@ -95,7 +98,7 @@ class ColorSchemeProcessor @Inject constructor(
+             // 3. Generate new color scheme
+             return generateAndCacheColorScheme(
+                 albumArtUri = albumArtUri,
+-                paletteStyle = paletteStyle,
++                paletteStyle = style,
+                 colorAccuracyLevel = resolvedAccuracyLevel,
+                 forceRefresh = forceRefresh
+             )
+diff --git a/app/src/main/java/com/theveloper/pixelplay/presentation/viewmodel/ThemeStateHolder.kt b/app/src/main/java/com/theveloper/pixelplay/presentation/viewmodel/ThemeStateHolder.kt
+index a2bb221..878e187 100644
+--- a/app/src/main/java/com/theveloper/pixelplay/presentation/viewmodel/ThemeStateHolder.kt
++++ b/app/src/main/java/com/theveloper/pixelplay/presentation/viewmodel/ThemeStateHolder.kt
+@@ -234,6 +234,30 @@ class ThemeStateHolder @Inject constructor(
+          )
+     }
+ 
++    /** One preview per palette style, without changing anything that is saved. */
++    suspend fun getAlbumPalettePreviews(uriString: String): Map<AlbumArtPaletteStyle, ColorSchemePair> =
++        AlbumArtPaletteStyle.entries.mapNotNull { style ->
++            colorSchemeProcessor.getPreviewColorScheme(uriString, style, currentPaletteAccuracy)
++                ?.let { style to it }
++        }.toMap()
++
++    suspend fun getAlbumPaletteOverride(uriString: String): AlbumArtPaletteStyle? =
++        themePreferencesRepository.albumPaletteOverride(uriString)
++
++    /** Saves the choice for every artwork URI of an album and refreshes anything on screen. */
++    suspend fun setAlbumPaletteOverride(uriStrings: Set<String>, style: AlbumArtPaletteStyle?) {
++        themePreferencesRepository.setAlbumPaletteOverride(uriStrings, style)
++        uriStrings.forEach { uri ->
++            val isCurrent = _currentAlbumArtUri.value == uri
++            val activeFlow = individualAlbumColorSchemes[uri]
++            if (!isCurrent && activeFlow == null) return@forEach
++
++            val scheme = getOrGenerateColorScheme(uri)
++            activeFlow?.value = scheme
++            if (isCurrent) _currentAlbumArtColorSchemePair.value = scheme
++        }
++    }
++
+     suspend fun forceRegenerateColorScheme(
+         uriString: String?,
+         regenerateAllStyles: Boolean = false
+diff --git a/app/src/main/res/values/strings_library.xml b/app/src/main/res/values/strings_library.xml
+index 8b7c6c2..315844f 100644
+--- a/app/src/main/res/values/strings_library.xml
++++ b/app/src/main/res/values/strings_library.xml
+@@ -563,4 +563,8 @@
+     <string name="ai_state_daily_mix_updated">Daily Mix updated with AI</string>
+     <string name="ai_state_could_not_update">Could not update: %s</string>
+     <string name="ai_state_no_songs_for_mix">AI couldn\'t find songs for this mix</string>
++    <string name="album_colors_action">Album colors</string>
++    <string name="album_colors_title">Colors for %1$s</string>
++    <string name="album_colors_default">Use app setting</string>
++    <string name="album_colors_unavailable">Could not read this album\'s artwork.</string>
+ </resources>
+\ No newline at end of file
